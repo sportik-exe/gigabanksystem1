@@ -11,6 +11,8 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.util.*;
+import java.util.function.*;
+import java.util.stream.Collectors;
 
 /**
  * Сервис предоставляет аналитику по операциям пользователей
@@ -27,24 +29,21 @@ public class AnalyticsService {
     private final TransactionService tranSer = new TransactionService();
 
     public BigDecimal getMonthlySpendingByCategory(BankAccount bankAccount, String category) {
-        BigDecimal amount = BigDecimal.ZERO;
+
         if (!valSer.isValidBankAccount(bankAccount) || !valSer.isValidCategory(category))
-            return amount;
+            return BigDecimal.ZERO;
+
         YearMonth prevMonth = YearMonth.now().minusMonths(1);
         LocalDateTime start = DateUtils.getMonthStart(prevMonth);
         LocalDateTime end = DateUtils.getMonthEnd();
 
-        for (Transaction transaction : bankAccount.getTransactions()) {
-            if (TransactionType.PAYMENT.equals(transaction.getType())
-                    && transaction.getCategory().equals(category)) {
+        BigDecimal amount = bankAccount.getTransactions().stream()
+                .filter(t -> TransactionType.PAYMENT.equals(t.getType()))
+                .filter(t -> t.getCategory().equals(category))
+                .filter(t -> !t.getCreatedDate().isBefore(start) && t.getCreatedDate().isBefore(end))
+                .map(Transaction::getValue)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
 
-                LocalDateTime dt = transaction.getCreatedDate();
-                if (!dt.isBefore(start) && dt.isBefore(end)) {
-                    amount = amount.add(transaction.getValue());
-                }
-
-            }
-        }
         return amount;
     }
 
@@ -57,29 +56,25 @@ public class AnalyticsService {
      * @return мапа категория - сумма потраченных средств
      */
     public Map<String, BigDecimal> getMonthlySpendingByCategories(User user, Set<String> categories) {
-        Map<String, BigDecimal> result = new HashMap<>();
+
         Set<String> validCategories = tranSer.validateCategories(categories);
+
         if (!valSer.isValidUser(user) || categories == null || validCategories.isEmpty())
-            return result;
+            return Collections.emptyMap();
 
         YearMonth prevMonth = YearMonth.now().minusMonths(1);
         LocalDateTime start = DateUtils.getMonthStart(prevMonth);
         LocalDateTime end = DateUtils.getMonthEnd();
 
-        for (BankAccount bankAccount : user.getBankAccounts()) {
-            for (Transaction transaction : bankAccount.getTransactions()) {
-                if (TransactionType.PAYMENT.equals(transaction.getType())
-                        && validCategories.contains(transaction.getCategory())) {
-
-                    LocalDateTime dt = transaction.getCreatedDate();
-                    if (dt != null && !dt.isBefore(start) && dt.isBefore(end)) {
-                        result.merge(transaction.getCategory(), transaction.getValue(), BigDecimal::add);
-                    }
-                }
-            }
-        }
-
-        return result;
+        return user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .filter(t -> TransactionType.PAYMENT.equals(t.getType()))
+                .filter(t -> validCategories.contains(t.getCategory()))
+                .filter(t -> t.getCreatedDate() != null
+                        && !t.getCreatedDate().isBefore(start)
+                        && t.getCreatedDate().isBefore(end))
+                .collect(Collectors.groupingBy(Transaction::getCategory,
+                        Collectors.reducing(BigDecimal.ZERO, Transaction::getValue, BigDecimal::add)));
     }
 
     /**
@@ -89,19 +84,17 @@ public class AnalyticsService {
      * @return мапа категория - все операции совершенные по ней
      */
     public LinkedHashMap<String, List<Transaction>> getTransactionHistorySortedByAmount(User user) {
-        LinkedHashMap<String, List<Transaction>> result = new LinkedHashMap<>();
 
         if (!valSer.isValidUser(user))
-            return result;
+            return new LinkedHashMap<>();
 
-        List<Transaction> transactions = new ArrayList<>();
-        for (BankAccount bankAccount : user.getBankAccounts()) {
-            for (Transaction transaction : bankAccount.getTransactions()) {
-                if (TransactionType.PAYMENT.equals(transaction.getType()))
-                    transactions.add(transaction);
-            }
-        }
-        transactions.sort(Comparator.comparing(Transaction::getValue).reversed());
+        LinkedHashMap<String, List<Transaction>> result = new LinkedHashMap<>();
+
+        List<Transaction> transactions = user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .filter(t -> TransactionType.PAYMENT.equals(t.getType()))
+                .sorted(Comparator.comparing(Transaction::getValue).reversed())
+                .toList();
 
         for (Transaction transaction : transactions) {
             result.computeIfAbsent(transaction.getCategory(), k -> new ArrayList<>()).add(transaction);
@@ -116,26 +109,20 @@ public class AnalyticsService {
      * @param user - пользователь
      * @param n    - кол-во последних транзакций
      */
-        public List<Transaction> getLastNTransaction(User user, int n) {
+    public List<Transaction> getLastNTransaction(User user, int n) {
 
-            List<Transaction> result = new ArrayList<>();
+        if (!valSer.isValidUser(user))
+            return List.of();
 
-            if (!valSer.isValidUser(user))
-                return result;
+        List<Transaction> result = user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .sorted(Comparator.comparing(Transaction::getCreatedDate))
+                .toList();
 
-            List<Transaction> allTransaction = new ArrayList<>();
-            for (BankAccount bankAccount : user.getBankAccounts()) {
-                allTransaction.addAll(bankAccount.getTransactions());
-            }
+        int start = Math.max(0, result.size() - n);
 
-            allTransaction.sort(Comparator.comparing(Transaction::getCreatedDate));
-
-            int start = Math.max(0, allTransaction.size() - n);
-
-            result.addAll(allTransaction.subList(start, allTransaction.size()));
-
-            return result;
-        }
+        return result.subList(start, result.size());
+    }
 
     /**
      * Вывод топ-N самых больших платежных  транзакций пользователя
@@ -144,25 +131,92 @@ public class AnalyticsService {
      * @param n    - кол-во последних транзакций
      */
     public PriorityQueue<Transaction> getTopNLargestTransactions(User user, int n) {
-        PriorityQueue<Transaction> result = new PriorityQueue<>();
 
         if (!valSer.isValidUser(user))
-            return result;
+            return new PriorityQueue<>();
 
-        for (BankAccount bankAccount : user.getBankAccounts()) {
-            for (Transaction transaction : bankAccount.getTransactions()) {
-                if (TransactionType.PAYMENT.equals(transaction.getType())) {
-                    if (result.size() < n)
-                        result.offer(transaction);
-                    else if (result.peek() != null
-                            && result.peek().getValue().compareTo(transaction.getValue()) < 0) {
+        PriorityQueue<Transaction> result =
+                new PriorityQueue<>(Comparator.comparing(Transaction::getValue));
+
+        user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .filter(t -> TransactionType.PAYMENT.equals(t.getType()))
+                .forEach(t -> {
+                    if (result.size() < n) {
+                        result.offer(t);
+                    } else if (result.peek() != null
+                            && result.peek().getValue().compareTo(t.getValue()) < 0) {
                         result.poll();
-                        result.offer(transaction);
+                        result.offer(t);
                     }
-                }
-            }
-        }
+                });
 
         return result;
+    }
+
+    public void analyzePerformance(User user) {
+
+        List<Transaction> allTransactions = user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .collect(Collectors.toList());
+
+        System.out.println("Всего транзакций: " + allTransactions.size());
+
+        long start = System.currentTimeMillis();
+
+        allTransactions.stream()
+                .filter(t -> TransactionType.PAYMENT.equals(t.getType()))
+                .sorted((t1, t2) -> t2.getValue().compareTo(t1.getValue()))
+                .count();
+        long end = System.currentTimeMillis();
+        System.out.println("Время обычного потока: " + (end - start) + " мс");
+
+        start = System.currentTimeMillis();
+
+        allTransactions.parallelStream()
+                .filter(t -> TransactionType.PAYMENT.equals(t.getType()))
+                .sorted(Comparator.comparing(Transaction::getValue).reversed())
+                .count();
+
+        end = System.currentTimeMillis();
+        System.out.println("Время параллельного потока: " + (end - start) + " мс");
+    }
+
+    public List<Transaction> filterTransactions(User user, Predicate<Transaction> predicate) {
+        if (!valSer.isValidUser(user)) return List.of();
+
+        return user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .filter(predicate)
+                .collect(Collectors.toList());
+    }
+
+    public List<String> transformTransactions(User user, Function<Transaction, String> mapper) {
+        if (!valSer.isValidUser(user)) return List.of();
+
+        return user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .map(mapper)
+                .collect(Collectors.toList());
+    }
+
+    public void processTransactions(User user, Consumer<Transaction> consumer) {
+        if (!valSer.isValidUser(user)) return;
+
+        user.getBankAccounts().stream()
+                .flatMap(acc -> acc.getTransactions().stream())
+                .forEach(consumer);
+    }
+
+    public List<Transaction> createTransactionList(Supplier<List<Transaction>> supplier) {
+        return supplier.get();
+    }
+
+    public List<Transaction> mergeTransactionLists(
+            List<Transaction> list1,
+            List<Transaction> list2,
+            BiFunction<List<Transaction>, List<Transaction>, List<Transaction>> merger) {
+
+        return merger.apply(list1, list2);
     }
 }
